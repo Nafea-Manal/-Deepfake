@@ -1,264 +1,125 @@
-# Détection de deepfakes — Celeb-DF v2
+# Détection de deepfakes — FakeAVCeleb (visage + voix)
 
-Classifieur binaire (REAL / FAKE) sur des crops de visage issus de **Celeb-DF v2**, avec une
-application Flask qui compare en direct deux architectures indépendantes :
+Application Flask qui analyse une image ou une vidéo avec les modèles issus du notebook
+`FakeAVCeleb_RTX4090_Local.ipynb` et de l'expérience
+`resultats_fakeav (1)/resultats_fakeav/complet_20261218_161618`.
 
-| Modèle | Rôle | Cadre |
+## Modèles retenus
+
+| Branche | Architecture | Checkpoint | Seuil | AUC validation |
+|---|---|---|---|---|
+| Visage | EfficientNet-B0 (ImageNet, tête `Dropout(.35) + Linear(1280, 1)`) | `efficientnet_ajustement.pt` | 0,45 | 0,9936 |
+| Voix | CNN 4 blocs sur log-mel 128 × 128 | `voix_reg_complet.pt` | 0,70 | 1,0000 |
+
+Les checkpoints, seuils et paramètres sont lus automatiquement depuis
+`modeles_retenus.json` et `configuration.json` (`deepfake/config.py`).
+
+## Pipeline
+
+```
+Vidéo → PyAV (vidéo + audio)
+  ├─ 8 frames → détection Haar → crops 224 × 224 → EfficientNet → score visage
+  └─ audio mono 16 kHz → log-mel 128 × 128 → CNN → score voix
+        ↓ fusion A–D
+A = vidéo réelle / voix réelle      → AUTHENTIC
+B = vidéo réelle / voix fausse      → DEEPFAKE
+C = vidéo fausse / voix réelle      → DEEPFAKE
+D = vidéo fausse / voix fausse      → DEEPFAKE
+```
+
+Une image est analysée par la branche visage seule : la carte voix indique
+`Non applicable (pas d'audio)`. Pour la fusion complète, uploader une vidéo avec audio.
+Les scores affichés sont les sorties brutes du modèle (« score visage 0,00 (seuil 0,45) »),
+pas des probabilités calibrées ; aucun pourcentage de « confiance » n'est affiché.
+
+## Résultats du notebook (split de test)
+
+Les valeurs affichées dans l'interface et ci-dessous sont lues directement depuis les
+derniers `bilan.csv`, `rapport_categories.csv` et `modeles_retenus.json` du dossier
+`resultats_fakeav*/resultats_fakeav/complet_*` (`deepfake/config.py`, `resultats.py`).
+Après un ré-entraînement, l'interface reflète automatiquement les nouveaux chiffres et seuils.
+
+| Tâche | AUC | F1 macro |
 |---|---|---|
-| **ResNet-18** (Étudiant 2) | transfer learning ImageNet, fine-tuning | PyTorch |
-| **CNN Simple** (Étudiant 1) | réseau convolutif entraîné de zéro | Keras 3 / TensorFlow |
+| Visage | 0,9960 | 0,9696 |
+| Voix | 0,9989 | 0,9932 |
+| Vidéo réelle ou fausse | 0,9967 | 0,9692 |
+| Catégories A–D | — | 0,9628 |
 
-> Pour comprendre le projet pas à pas (rôle de chaque fichier, notions à maîtriser, étapes
-> restantes, questions de soutenance) : **[docs/guide-projet.md](docs/guide-projet.md)**.
+Baseline « toujours faux » : F1 macro 0,4286. Ces valeurs sont aussi affichées dans l'interface.
 
----
+## Démonstration pour la soutenance
 
-## ⚠️ Statut des métriques
+Les photos de `echantillons_20_photos/` viennent de l'échantillon d'entraînement et ne
+prouvent rien : la démo utilise donc des **vidéos du test**.
 
-**Les chiffres historiques du projet ne sont pas reproductibles par le code actuel.** Ils sont
-conservés ci-dessous pour mémoire, mais ne doivent pas être présentés comme les résultats de
-cette version.
+1. Sur le poste où se trouvent les MP4 de FakeAVCeleb, copier les vidéos de démo :
+   ```bash
+   python preparer_demo.py "…\resultats_fakeav\complet_20261218_161618\predictions_test.csv"
+   ```
+   Le script copie dans `demo_videos/` une vidéo bien classée par catégorie (A–D) et une
+   vidéo mal classée (une erreur du modèle, plus crédible à la soutenance).
+   `demo_videos/` est dans `.gitignore` : ne pas publier de vidéos FakeAVCeleb sur GitHub.
+2. Ajouter un clip de 5 à 10 s **hors FakeAVCeleb**, avec visage de face et parole,
+   nommé `demo_videos/HORS_*.mp4` (votre propre vidéo avec votre accord, ou un clip dont
+   vous avez les droits).
+3. Dans l'interface, « Démo vidéo du test » analyse une vidéo du test avec fusion A–D ;
+   « Démo vidéo hors FakeAVCeleb » affiche explicitement :
+   « le modèle n'a pas été validé sur ce type de vidéo ».
 
-| Modèle | Accuracy | AUC | Precision (FAKE) | Recall (FAKE) | F1 (FAKE) | Statut |
-|---|---|---|---|---|---|---|
-| ResNet-18 | 93,79 % | 98,89 % | 90,75 % | 97,50 % | 94,00 % | archivé, non reproductible |
-| CNN Simple | 89,77 % | 96,23 % | 91,95 % | 87,15 % | 89,48 % | **invalide** (voir ci-dessous) |
+La parité notebook / application se vérifie avec `tests/test_parite.py` :
+```powershell
+$env:FAKEAV_PREDICTIONS = "C:\…\resultats_fakeav\complet_20261218_161618\predictions_test.csv"
+pytest tests/test_parite.py -v
+```
+Sans cette variable, le test est sauté. Il compare images, spectrogramme, scores (tolérance
+0,02 entre BF16 GPU et FP32) et décision A–D sur 8 vidéos du test.
 
-Trois raisons :
-
-1. `result_etudiant2/resnet18_history.csv` a un schéma de colonnes différent de celui produit par
-   le notebook ; ces artefacts proviennent d'une version antérieure du code.
-2. Le fichier `cnn_simple.keras` livré contient ses **couches d'augmentation dans son graphe**.
-   À l'inférence, la même image pouvait changer de verdict (mesuré : 6 images sur 20, avec des
-   probabilités allant de 0,04 à 0,98 pour une même image). Les 89,77 % du CNN ont donc été
-   calculés sur des images bruitées, pas sur un classifieur déterministe.
-3. Toutes les métriques étaient calculées **au niveau frame**, alors que les frames d'une même
-   vidéo sont presque identiques : le niveau vidéo (bien plus bas) n'était pas rapporté.
-
-### Ce qui est mesuré aujourd'hui
-
-Le code corrige les deux défauts : le CNN est chargé sans ses couches aléatoires (avec test de
-déterminisme au démarrage) et l'évaluation rapporte les deux niveaux. Sur les **20 échantillons**
-fournis dans `echantillons_20_photos/` — échantillon minuscule, donné comme contrôle de bon
-fonctionnement et non comme résultat :
-
-| Modèle | Verdicts corrects | Consensus entre les deux modèles |
-|---|---|---|
-| ResNet-18 | **17 / 20** | 18 / 20 |
-| CNN Simple (déterministe) | **15 / 20** | |
-
-Pour obtenir de vraies métriques, relancer l'évaluation sur le split de test complet :
+## Lancer l'application
 
 ```bash
-python scripts/evaluate_on_split.py \
-  --dataset Celeb_V2 \
-  --splits result_etudiant1/split_par_video.csv
-```
-
-Le script calcule le seuil sur la validation, évalue au niveau frame **et** vidéo, ajoute un
-intervalle de confiance bootstrap et un test de McNemar, puis écrit
-`result_etudiant2/reevaluation/metrics.json` et `predictions.csv`.
-
----
-
-## Architecture
-
-![Architecture du projet](deepfake_architecture.png)
-
-> Schéma de la **version initiale**. Les corrections apportées depuis sont : détection et
-> recadrage du visage avant l'inférence, CNN chargé sans couches stochastiques, seuil de décision
-> lu depuis `model_card.json` (choisi sur la validation) et métriques au niveau vidéo.
-
----
-
-## Structure du dépôt
-
-```
-DeepLearningProjetCode/
-├── app.py                              # Application Flask (routes, rendu, erreurs)
-├── model_card.json                     # Contrat entraînement ↔ déploiement
-├── requirements.txt                    # Dépendances d'exécution
-├── requirements-dev.txt                # Notebook + tests
-├── pyproject.toml                      # Configuration pytest
-│
-├── deepfake/                           # Code partagé (app, scripts, tests)
-│   ├── config.py                       # carte de modèle, chemins
-│   ├── preprocess.py                   # EXIF, alpha, resize bilinéaire 128×128, normalisation
-│   ├── face.py                         # détection YuNet + recadrage du visage
-│   ├── models.py                       # chargement strict, suppression des couches aléatoires
-│   └── metrics.py                      # AUC, seuils, niveau vidéo, bootstrap, McNemar, ECE
-│
-├── templates/index.html                # Interface (Dark Forest / Forensic Minimal)
-├── models/face_detection_yunet_2023mar.onnx
-├── scripts/
-│   ├── download_face_model.py          # télécharge YuNet (SHA-256 vérifié)
-│   ├── export_inference_model.py       # exporte un CNN déterministe
-│   └── evaluate_on_split.py            # métriques frame + vidéo, IC95, McNemar
-│
-├── deepfake-resnet18-etudiant2.ipynb   # Entraînement + évaluation ResNet-18
-├── resnet18.pt                         # Poids ResNet-18
-├── cnn_simple.keras                    # Poids CNN Simple (couches aléatoires retirées au chargement)
-│
-├── echantillons_20_photos/             # 20 crops étiquetés pour la démonstration
-├── result_etudiant1/                   # Artefacts CNN Simple (historiques)
-├── result_etudiant2/                   # Artefacts ResNet-18 (historiques)
-│
-├── tests/                              # 45 tests (pytest)
-└── docs/
-    ├── guide-projet.md                 # Comprendre, terminer, soutenir (étapes pas à pas)
-    └── revue-initiale.md               # Audit initial, postes corrigés
-```
-
----
-
-## Modèles
-
-### ResNet-18 — `resnet18.pt`
-
-| Composant | Détail |
-|---|---|
-| Entrée | 128 × 128 × 3, normalisée ImageNet |
-| Backbone | `torchvision.models.resnet18`, poids ImageNet |
-| Tête | `Dropout(0.5) → Linear(512, 1)` |
-| Perte | BCEWithLogits |
-| Inférence | `sigmoid(logit)` |
-| Device | CUDA → MPS → CPU |
-
-### CNN Simple — `cnn_simple.keras`
-
-| Composant | Détail |
-|---|---|
-| Entrée | 128 × 128 × 3, pixels 0–255 |
-| Normalisation | `Rescaling(1/255)` intégrée |
-| Backbone | 4 × `Conv2D → BatchNorm → ReLU → MaxPool` |
-| Tête | `GlobalAveragePooling → Dropout → Dense(1, sigmoid)` |
-| Optimiseur | Adam |
-
-> **Point important.** L'artefact livré embarque ses couches `RandomFlip`, `RandomRotation`,
-> `RandomBrightness`, `RandomContrast` et `Dropout` dans le graphe, et elles s'appliquent à
-> l'inférence. `deepfake.models.load_cnn` reconstruit un graphe déterministe à poids identiques,
-> puis `check_determinism` vérifie que deux appels identiques donnent les mêmes sorties. Le
-> démarrage de l'application échoue explicitement si ce n'est pas le cas.
-
----
-
-## Dataset et split
-
-`result_etudiant1/split_par_video.csv` (colonnes `rel_path,label,video,split`) :
-
-| Split | Images | FAKE | Vidéos |
-|---|---|---|---|
-| train | 80 798 | 50,2 % | — |
-| validation | 10 078 | 50,3 % | — |
-| test | 10 155 | 49,9 % | — |
-
-- Labels : `0 = REAL`, `1 = FAKE`.
-- Split **par vidéo** : le notebook vérifie qu'aucune vidéo n'apparaît dans deux splits.
-- Limite connue : la séparation par vidéo n'empêche pas une fuite d'**identité** (une personne
-  filmée dans un vrai clip d'entraînement peut apparaître dans un faux clip de test).
-- Celeb-DF v2 n'est pas distribué ici : voir ses [conditions d'utilisation](https://github.com/yuezunli/celeb-deepfakeforensics).
-
----
-
-## Application web
-
-```bash
+python -m pip install -r requirements.txt
 python app.py
-# → http://localhost:5001
+# → http://localhost:5001 (port suivant si occupé)
 ```
 
-### Pipeline d'inférence
-
-```
-Image / vidéo (n'importe quelle résolution)
-  │
-  ├─ décodage + EXIF + alpha sur fond blanc → RGB
-  ├─ détection YuNet → plus grand visage détecté (aucun visage ⇒ erreur 422 explicite)
-  ├─ recadrage carré avec marge de 25 % (borné à l'image)
-  └─ resize bilinéaire 128 × 128
-        ├─ normalisation ImageNet  → ResNet-18
-        └─ pixels 0–255            → CNN Simple (Rescaling interne)
-```
-
-Aucune image sans visage détectable n'est analysée : c'était la principale cause de prédictions
-silencieusement fausses sur les photos ordinaires.
+Aucun TensorFlow n'est nécessaire : la version active utilise uniquement PyTorch et PyAV.
 
 ### Routes
 
 | Méthode | Chemin | Description |
 |---|---|---|
-| `GET` / `POST` | `/` | Interface (upload et analyse) |
-| `POST` | `/demo` | Échantillon aléatoire du dépôt, avec vérité terrain affichée |
+| `GET` / `POST` | `/` | Interface (upload, matrice A–D, scores par frame, spectrogramme) |
+| `POST` | `/demo` | Vidéo aléatoire du test (`demo_videos/`), avec vérité terrain |
+| `POST` | `/demo-hors` | Vidéo hors FakeAVCeleb (`HORS_*.mp4`), mention « non validé » |
 | `POST` | `/api/predict` | API JSON |
-| `GET` | `/health` | État du chargement, device, seuil, erreurs |
+| `GET` | `/health` | État des modèles, device, versions et erreurs |
 
-### Codes d'erreur de l'API
-
-| Code | `error` | Cause |
-|---|---|---|
-| 400 | `missing_file` / `unreadable` | fichier absent ou illisible |
-| 413 | `file_too_large` | au-delà de 32 Mo |
-| 422 | `no_face` | aucun visage détecté |
-| 503 | `detector_unavailable` | OpenCV ou modèle YuNet absent |
-| 500 | `internal_error` | erreur inattendue (journalisée, non détaillée) |
-
-### Exemple
+### Exemple API
 
 ```bash
-curl -X POST http://localhost:5001/api/predict \
-  -F "file=@echantillons_20_photos/01_REAL_id35_0008_face_15135.jpg"
+curl.exe --noproxy "*" -s -F "file=@echantillons_20_photos/01_REAL_id35_0008_face_15135.jpg" http://127.0.0.1:5001/api/predict
 ```
 
 ```json
 {
   "status": "success",
-  "consensus": true,
-  "faces_detected": 1,
-  "frames": null,
-  "threshold": 0.5,
   "models": {
-    "resnet18": {
-      "verdict": "REAL", "confidence": 99.6,
-      "prob_fake": 0.4, "prob_real": 99.6,
-      "threshold": 0.5, "latency_ms": 7.3
-    },
-    "cnn_simple": {
-      "verdict": "REAL", "confidence": 99.5,
-      "prob_fake": 0.5, "prob_real": 99.5,
-      "threshold": 0.5, "latency_ms": 16.5
-    }
-  }
+    "visage": {"verdict": "REAL", "score": 0.001, "threshold": 0.45, "latency_ms": 12.3},
+    "voix": {"verdict": "—", "score": null, "error": "aucune piste audio dans une image"}
+  },
+  "categorie": null,
+  "verdict_global": null,
+  "frame_scores": [0.1],
+  "thresholds": {"visage": 0.45, "voix": 0.7}
 }
 ```
 
-`consensus` vaut `null` dès qu'un modèle est indisponible : l'interface affiche alors
-« PARTIAL ANALYSIS » au lieu de prétendre à un accord.
+Le champ `score` est la sortie brute du réseau (non calibrée), pas une probabilité.
+L'interface l'affiche sous la forme « score visage 0,00 (seuil 0,45) ».
 
-### Vidéo
-
-Cinq frames réparties sur la durée sont analysées ; les probabilités sont moyennées et le nombre
-de frames exploitées est renvoyé. Une vidéo sans visage détectable est refusée (`422`).
-
----
-
-## Installation
-
-```bash
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt      # application
-pip install -r requirements-dev.txt  # notebook + tests (facultatif)
-```
-
-Python : testé avec 3.14 et TensorFlow 2.22 ; TensorFlow 2.15+ impose ses propres contraintes de
-version, vérifier la compatibilité avec votre interpréteur.
-
-Le détecteur de visages est fourni (`models/face_detection_yunet_2023mar.onnx`, 227 Ko, licence
-MIT/OpenCV Zoo). Pour le retélécharger :
-
-```bash
-python scripts/download_face_model.py
-```
+Codes d'erreur : `400` (`missing_file` / `unreadable`), `413` (`file_too_large`),
+`422` (`no_face`), `503` (`detector_unavailable`), `500` (`internal_error`).
 
 ### Variables d'environnement
 
@@ -270,84 +131,30 @@ python scripts/download_face_model.py
 | `LOG_LEVEL` | `INFO` | verbosité des journaux |
 | `FLASK_DEBUG` | `0` | `1` pour le mode debug Flask |
 
-> macOS : AirPlay occupe le port 5000, l'application démarre sur 5001.
+Le détecteur YuNet est fourni dans `models/face_detection_yunet_2023mar.onnx`.
+Pour le retélécharger : `python scripts/download_face_model.py`.
 
----
+## Structure
+
+```
+app.py                         routes Flask et orchestration
+preparer_demo.py               copie des vidéos du test dans demo_videos/
+resultats.py                   lecture des résultats du notebook
+deepfake/config.py             carte FakeAV, seuils, métriques
+deepfake/fakeav.py             modèles, Haar, log-mel, fusion A–D
+deepfake/face.py               détecteur YuNet (repli)
+deepfake/preprocess.py         décodage image et RGB
+templates/index.html           interface
+tests/                         tests automatisés
+FakeAVCeleb_RTX4090_Local.ipynb notebook d'entraînement
+resultats_fakeav (1)/          checkpoints, config et CSV de résultats
+echantillons_20_photos/        images de l'échantillon (tests uniquement)
+demo_videos/                   vidéos du test + clip hors FakeAVCeleb (ignoré par git)
+```
 
 ## Tests
 
 ```bash
-pytest                    # tout (45 tests, ~10 s hors téléchargement de poids)
-pytest -m "not models"    # tests rapides, sans PyTorch/TensorFlow
+python -m compileall -q app.py deepfake tests scripts
+python -m pytest -q
 ```
-
-Couverture : métriques (AUC, seuils, agrégation vidéo, McNemar, ECE), prétraitement (EXIF, alpha,
-normalisation), détection de visages, chargement des modèles, API Flask (200/400/404/413/422/503)
-et non-régression du déterminisme du CNN.
-
-Un workflow GitHub Actions (`.github/workflows/ci.yml`) est fourni : compilation de tous les
-modules et tests rapides à chaque push, une fois ce fichier versionné.
-
----
-
-## Reproduire l'entraînement
-
-Le notebook `deepfake-resnet18-etudiant2.ipynb` est autonome (aucun import du package `deepfake`).
-Il attend un CSV `rel_path,label,video,split` et le dataset Celeb-DF v2 extrait.
-
-| Variable | Rôle |
-|---|---|
-| `DEEPFAAKE_DATASET_DIR` | racine des images |
-| `DEEPFAAKE_SPLIT_CSV` | CSV du split |
-| `DEEPFAAKE_OUTPUT_DIR` | dossier des artefacts |
-| `DEEPFAAKE_EPOCHS_HEAD` / `DEEPFAAKE_EPOCHS_FINETUNE` | nombre d'époques |
-| `DEEPFAAKE_BATCH_SIZE`, `DEEPFAAKE_WORKERS`, `DEEPFAAKE_SEED`, `DEEPFAAKE_AMP` | réglages |
-
-Sans variables d'environnement, le notebook détecte automatiquement `/kaggle/input`. Les
-métadonnées Kaggle sont configurées pour **GPU + Internet activés** (les poids ImageNet sont
-téléchargés au premier lancement).
-
-Sorties dans `result_etudiant2/reproduction/` :
-
-```
-resnet18_best.pt          meilleur checkpoint (sélection sur l'AUC de validation)
-resnet18_history.csv      historique par époque et par phase
-predictions.csv           probabilités par image de test
-resnet18_courbes.png      pertes / exactitude / AUC, séparées par phase
-resnet18_roc_pr.png       ROC et précision-rappel
-resnet18_confusion.png    matrice de confusion
-resnet18_calibration.png  diagramme de fiabilité (ECE)
-resnet18_erreurs.png      12 erreurs les plus confiantes
-resnet18_gradcam.png      Grad-CAM sur vrais positifs et faux négatifs
-cnn_simple_inference.keras  CNN sans couches aléatoires
-model_card.json           seuil retenu + métriques (à copier à la racine pour le déploiement)
-```
-
-Le notebook rapporte les métriques **frame et vidéo**, un IC95 bootstrap, un test de McNemar
-entre les deux modèles et un test de robustesse à la recompression JPEG (q=90/70/50).
-
-### Régénérer l'artefact CNN
-
-```bash
-python scripts/export_inference_model.py
-# vérifie le déterminisme, retire les couches aléatoires, écrit cnn_simple_inference.keras
-```
-
----
-
-## Limites
-
-- Une prédiction porte sur un **crop de visage** : elle ne prouve pas qu'une vidéo entière est
-  truquée. Aucune analyse temporelle (cohérence inter-frames) ni audio n'est réalisée.
-- Celeb-DF v2 contient une seule famille de manipulations (FaceSwap) : la généralisation à
-  d'autres générateurs n'est pas garantie.
-- Les probabilités ne sont pas garanties calibrées (voir l'ECE du notebook) : les afficher comme
-  « confiance » est optimiste.
-- Le seuil de décision est un compromis ; selon l'usage (modération, expertise forensique), il
-  faut choisir le point de la courbe précision-rappel en fonction du coût des erreurs.
-
-## Licence
-
-Projet universitaire, usage académique uniquement. Le dataset Celeb-DF v2 est soumis à ses
-[propres conditions](https://github.com/yuezunli/celeb-deepfakeforensics) ; le détecteur YuNet
-provient d'OpenCV Zoo (licence MIT).

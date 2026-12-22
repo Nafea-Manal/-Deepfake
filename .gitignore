@@ -18,3 +18,12 @@ uploads/
 result_etudiant2/reproduction/
 result_etudiant2/reevaluation/
 cnn_simple_inference.keras
+
+
+resultats_fakeav*/
+cache_*/
+*.npz
+*.mp4
+FakeAVCeleb_v1/
+demo_videos/
+data/

@@ -1,10 +1,5 @@
-"""Boîte à outils partagée pour la détection de deepfakes (Celeb-DF v2).
+"""Boîte à outils partagée pour la détection de deepfakes FakeAVCeleb."""
 
-Ce package est importé par l'application Flask et par les scripts du dépôt, afin
-que le prétraitement, le chargement des modèles et les métriques ne soient
-définis qu'à un seul endroit.
-"""
+from .config import FakeAVCard, load_fakeav_card, load_fakeav_metrics
 
-from .config import ModelCard, load_model_card
-
-__all__ = ["ModelCard", "load_model_card"]
+__all__ = ["FakeAVCard", "load_fakeav_card", "load_fakeav_metrics"]

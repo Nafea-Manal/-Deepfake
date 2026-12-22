@@ -113,6 +113,27 @@ body {
 .badge-fake { background: var(--fake-bg); color: var(--fake-text); border: 1px solid var(--fake-bdr); }
 .badge-warn { background: rgba(120,53,15,.4); color: #fbbf24; border: 1px solid #78350f; }
 
+/* ── Category matrix ──────────────────────────────────────────────────── */
+.cat-grid { display:grid;grid-template-columns:1fr 1fr;gap:6px; }
+.cat-cell {
+  padding:.6rem .7rem;border-radius:7px;border:1px solid var(--border);
+  background:var(--surface);opacity:.5;
+  transition:opacity .3s ease,border-color .3s ease,background .3s ease;
+}
+.cat-cell.cat-active { opacity:1;border-color:var(--green-hi);background:rgba(16,185,129,.12); }
+.cat-cell.cat-active.cat-fake { border-color:var(--fake-text);background:var(--fake-bg); }
+
+/* ── Pipeline steps and metric rows ───────────────────────────────────── */
+.step { display:flex;gap:.65rem;align-items:flex-start;padding:.5rem 0;border-bottom:1px solid var(--border); }
+.step:last-child { border-bottom:none; }
+.step-num {
+  flex-shrink:0;width:18px;height:18px;border-radius:5px;
+  border:1px solid var(--border-hi);color:var(--green);
+  font-size:9px;line-height:16px;text-align:center;
+}
+.metric-row { display:flex;justify-content:space-between;gap:.5rem;padding:.3rem 0;border-bottom:1px dashed var(--border); }
+.metric-row:last-child { border-bottom:none; }
+
 /* ── Buttons (press on pointer-down — Apple §1) ──────────────────────── */
 .btn {
   cursor: pointer;
@@ -213,9 +234,9 @@ body {
     </div>
 
     <div style="display:flex;align-items:center;gap:.5rem;">
-      <span class="dot-live" style="display:inline-block;width:6px;height:6px;border-radius:50%;background:{% if resnet_ready and cnn_ready %}var(--green){% else %}#fbbf24{% endif %};"></span>
+      <span class="dot-live" style="display:inline-block;width:6px;height:6px;border-radius:50%;background:{% if visage_ready and voix_ready %}var(--green){% else %}#fbbf24{% endif %};"></span>
       <span class="mono text-caption" style="font-size:10px;color:var(--fg-muted);letter-spacing:.06em;">
-        {% if resnet_ready and cnn_ready %}2 / 2 MODELS LOADED{% else %}PARTIAL LOAD{% endif %}
+        {% if visage_ready and voix_ready %}2 / 2 MODELS LOADED{% else %}PARTIAL LOAD{% endif %}
       </span>
     </div>
 
@@ -231,6 +252,7 @@ body {
       {% for cat, msg in messages %}
         <div style="padding:.75rem 1rem;border-radius:8px;font-size:13px;border:1px solid;
                     {% if cat == 'error' %}background:var(--fake-bg);color:var(--fake-text);border-color:var(--fake-bdr);
+                    {% elif cat == 'warning' %}background:rgba(120,53,15,.4);color:#fbbf24;border-color:#78350f;
                     {% else %}background:var(--real-bg);color:var(--real-text);border-color:var(--real-bdr);{% endif %}">
           {{ msg }}
         </div>
@@ -246,7 +268,7 @@ body {
 
   <!-- PAGE TITLE -->
   <div class="anim-up" style="margin-bottom:2.5rem;">
-    <p class="mono text-caption" style="font-size:11px;color:var(--fg-dim);letter-spacing:.08em;margin-bottom:.5rem;">CELEB-DF V2 // BINARY CLASSIFICATION</p>
+    <p class="mono text-caption" style="font-size:11px;color:var(--fg-dim);letter-spacing:.08em;margin-bottom:.5rem;">FAKEAVCELEB V1.2 // FUSION VISAGE + VOIX</p>
     <h1 class="text-display" style="font-size:clamp(1.6rem,3vw,2.25rem);font-weight:700;color:#e8f5ed;line-height:1.1;">
       Deepfake Detection<br>
       <span style="color:var(--green);font-weight:300;">Dual-Model Analysis</span>
@@ -267,9 +289,9 @@ body {
         <div id="dropPrompt">
           <!-- No icon — text-only prompt -->
           <p class="mono text-caption" style="font-size:11px;color:var(--fg-dim);letter-spacing:.05em;margin-bottom:.5rem;">DRAG &amp; DROP</p>
-          <p style="font-size:14px;font-weight:500;color:var(--fg-muted);">or browse an image</p>
-          <p class="mono text-caption" style="font-size:10px;color:var(--fg-dim);margin-top:.5rem;">JPG · PNG · WEBP · MP4 — visage recadré automatiquement</p>
-          <p class="mono text-caption" style="font-size:10px;color:var(--fg-dim);margin-top:.25rem;">Entrée modèle : {{ img_size }}×{{ img_size }} · seuil {{ '%.2f'|format(threshold) }}</p>
+          <p style="font-size:14px;font-weight:500;color:var(--fg-muted);">or browse a video</p>
+          <p class="mono text-caption" style="font-size:10px;color:var(--fg-dim);margin-top:.5rem;">MP4 · MOV — vidéo avec audio (visage + voix)</p>
+          <p class="mono text-caption" style="font-size:10px;color:var(--fg-dim);margin-top:.25rem;">Image : visage seul · entrée {{ img_size }}×{{ img_size }} · seuils {{ '%.2f'|format(thresholds.visage) }} / {{ '%.2f'|format(thresholds.voix) }}</p>
         </div>
 
         <div id="previewWrap" style="display:none;flex-direction:column;align-items:center;gap:.75rem;">
@@ -293,18 +315,27 @@ body {
       <form action="/demo" method="POST" style="margin-top:.6rem;">
         <button type="submit" class="btn"
                 style="width:100%;padding:.65rem;border-radius:8px;background:transparent;color:var(--fg-muted);font-size:12px;border:1px solid var(--border);letter-spacing:.01em;">
-          Run demo sample
+          Démo vidéo du test
         </button>
       </form>
+      <form action="/demo-hors" method="POST" style="margin-top:.6rem;">
+        <button type="submit" class="btn"
+                style="width:100%;padding:.65rem;border-radius:8px;background:transparent;color:#fbbf24;font-size:12px;border:1px solid #78350f;letter-spacing:.01em;">
+          Démo vidéo hors FakeAVCeleb
+        </button>
+      </form>
+      <p class="text-caption" style="font-size:10px;color:var(--fg-dim);margin-top:.5rem;line-height:1.45;">
+        Vidéo hors FakeAVCeleb : le modèle n'a pas été validé sur ce type de vidéo.
+      </p>
 
       <!-- Model status -->
       <div style="margin-top:1.75rem;padding-top:1.25rem;border-top:1px solid var(--border);">
         <p class="mono text-caption" style="font-size:10px;color:var(--fg-dim);letter-spacing:.08em;margin-bottom:.75rem;">LOADED MODELS</p>
 
         {% for name, ready, meta in [
-            ('CNN Baseline', cnn_ready, 'Keras · 4× Conv2D · Adam'),
-            ('ResNet-18',    resnet_ready, 'PyTorch · ImageNet · Transfer')
-           ] %}
+            ('EfficientNet-B0 · visage', visage_ready, 'PyTorch · ' ~ img_size ~ '×' ~ img_size ~ ' · seuil ' ~ '%.2f'|format(thresholds.visage)),
+            ('CNN log-mel · voix',       voix_ready, 'PyTorch · mel ' ~ n_mels ~ ' · seuil ' ~ '%.2f'|format(thresholds.voix))
+            ] %}
         <div style="display:flex;align-items:center;justify-content:space-between;padding:.55rem .7rem;border-radius:6px;border:1px solid var(--border);background:var(--surface);margin-bottom:.5rem;">
           <div style="display:flex;align-items:center;gap:.6rem;">
             <span style="width:5px;height:5px;border-radius:50%;background:{% if ready %}var(--green){% else %}var(--fake-text){% endif %};flex-shrink:0;"></span>
@@ -324,37 +355,101 @@ body {
         {% endif %}
       </div>
 
+      <!-- Inference pipeline -->
+      <div style="margin-top:1.5rem;padding-top:1.25rem;border-top:1px solid var(--border);">
+        <p class="mono text-caption" style="font-size:10px;color:var(--fg-dim);letter-spacing:.08em;margin-bottom:.6rem;">PIPELINE D'INFÉRENCE</p>
+        {% for number, title, detail in [
+            ('1','Décodage vidéo','PyAV · flux vidéo + audio'),
+            ('2', frames ~ ' crops visage','Haar · carrés ' ~ img_size ~ '×' ~ img_size),
+            ('3','EfficientNet-B0','ImageNet · score moyen'),
+            ('4','Log-mel audio',(sample_rate // 1000) ~ ' kHz · ' ~ n_mels ~ ' bandes · 4 s'),
+            ('5','CNN voix','4 blocs conv/silu'),
+            ('6','Fusion A–D','seuils ' ~ '%.2f'|format(thresholds.visage) ~ ' / ' ~ '%.2f'|format(thresholds.voix))
+            ] %}
+        <div class="step">
+          <span class="step-num mono">{{ number }}</span>
+          <div>
+            <p style="font-size:11px;font-weight:600;color:var(--fg);">{{ title }}</p>
+            <p class="text-caption" style="font-size:10px;color:var(--fg-dim);">{{ detail }}</p>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+
+      <!-- Project results -->
+      <div style="margin-top:1.5rem;padding-top:1.25rem;border-top:1px solid var(--border);">
+        <p class="mono text-caption" style="font-size:10px;color:var(--fg-dim);letter-spacing:.08em;margin-bottom:.6rem;">RÉSULTATS DU PROJET · TEST</p>
+        {% if metrics.validation.visage is not none %}
+        <div class="metric-row">
+          <span class="text-caption" style="font-size:10px;color:var(--fg-muted);">AUC validation · visage</span>
+          <span class="mono" style="font-size:10px;color:var(--green);">{{ '%.4f'|format(metrics.validation.visage) }}</span>
+        </div>
+        {% endif %}
+        {% if metrics.validation.voix is not none %}
+        <div class="metric-row">
+          <span class="text-caption" style="font-size:10px;color:var(--fg-muted);">AUC validation · voix</span>
+          <span class="mono" style="font-size:10px;color:var(--green);">{{ '%.4f'|format(metrics.validation.voix) }}</span>
+        </div>
+        {% endif %}
+        {% for row in metrics.test %}
+        {% if row.tache in ['Visage', 'Voix', 'Vidéo réelle ou fausse', 'Catégories A à D'] %}
+        <div class="metric-row">
+          <span class="text-caption" style="font-size:10px;color:var(--fg-muted);">{{ row.tache }}</span>
+          <span class="mono" style="font-size:10px;color:var(--fg);">
+            {% if row.auc is not none %}AUC {{ '%.3f'|format(row.auc) }} · {% endif %}F1 {{ '%.3f'|format(row.f1_macro) }}
+          </span>
+        </div>
+        {% endif %}
+        {% endfor %}
+        {% if not metrics.test %}
+        <p class="text-caption" style="font-size:10px;color:var(--fg-dim);">Métriques indisponibles.</p>
+        {% endif %}
+        {% if metrics.categories %}
+        <p class="mono text-caption" style="font-size:9px;color:var(--fg-dim);letter-spacing:.07em;margin-top:.7rem;margin-bottom:.35rem;">F1 PAR CATÉGORIE</p>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;">
+          {% for entry in metrics.categories %}
+          <span class="mono" style="font-size:10px;color:var(--fg-muted);border:1px solid var(--border);border-radius:5px;padding:.2rem .4rem;">
+            {{ entry.categorie }} · {{ '%.2f'|format(entry.f1) }}
+          </span>
+          {% endfor %}
+        </div>
+        {% endif %}
+      </div>
+
     </div>
 
     <!-- ── RIGHT: RESULTS ────────────────────────────────────────── -->
     <div class="anim-up-d2">
       {% if result %}
 
-        <!-- Consensus banner -->
-        {% set consensus = result.consensus %}
+        <!-- Fusion banner -->
+        {% set verdict_final = result.verdict_global %}
         <div class="anim-materialize" style="margin-bottom:1.25rem;padding:1rem 1.25rem;border-radius:10px;
-             border:1px solid {% if consensus and result.resnet.verdict == 'REAL' %}var(--real-bdr){% elif consensus and result.resnet.verdict == 'FAKE' %}var(--fake-bdr){% else %}var(--border-hi){% endif %};
-             background:{% if consensus and result.resnet.verdict == 'REAL' %}var(--real-bg){% elif consensus and result.resnet.verdict == 'FAKE' %}var(--fake-bg){% else %}rgba(120,53,15,.3){% endif %};">
+             border:1px solid {% if verdict_final == 'REAL' %}var(--real-bdr){% elif verdict_final == 'FAKE' %}var(--fake-bdr){% else %}var(--border-hi){% endif %};
+             background:{% if verdict_final == 'REAL' %}var(--real-bg){% elif verdict_final == 'FAKE' %}var(--fake-bg){% else %}rgba(120,53,15,.3){% endif %};">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap;">
             <div>
-              <p class="mono text-caption" style="font-size:10px;letter-spacing:.08em;color:var(--fg-dim);margin-bottom:.3rem;">CONSENSUS</p>
+              <p class="mono text-caption" style="font-size:10px;letter-spacing:.08em;color:var(--fg-dim);margin-bottom:.3rem;">FUSION FINALE</p>
               <p class="text-display" style="font-size:1.35rem;font-weight:700;
-                 color:{% if consensus and result.resnet.verdict == 'REAL' %}var(--real-text){% elif consensus and result.resnet.verdict == 'FAKE' %}var(--fake-text){% else %}#fbbf24{% endif %};">
-                {% if result.consensus is none %}
-                  PARTIAL ANALYSIS
-                {% elif consensus %}
-                  {{ 'AUTHENTIC' if result.resnet.verdict == 'REAL' else 'DEEPFAKE DETECTED' }}
-                {% else %}
-                  MODELS DIVERGE
-                {% endif %}
+                 color:{% if verdict_final == 'REAL' %}var(--real-text){% elif verdict_final == 'FAKE' %}var(--fake-text){% else %}#fbbf24{% endif %};">
+                 {% if not verdict_final %}
+                   ANALYSE PARTIELLE
+                 {% elif verdict_final == 'REAL' %}
+                   AUTHENTIC
+                 {% else %}
+                   DEEPFAKE DETECTED
+                 {% endif %}
               </p>
               <p style="font-size:12px;color:var(--fg-muted);margin-top:.3rem;">
-                {% if result.consensus is none %}Un modèle au moins est indisponible : aucun consensus n'est calculé.
-                {% elif consensus %}Both models agree on this sample.
-                {% else %}ResNet-18 → <strong style="color:var(--fg);">{{ result.resnet.verdict }}</strong> &nbsp;·&nbsp; CNN → <strong style="color:var(--fg);">{{ result.cnn.verdict }}</strong>{% endif %}
+                {% if result.categorie %}
+                  Catégorie <strong style="color:var(--fg);">{{ result.categorie }}</strong> — {{ result.categorie_libelle }}
+                  &nbsp;·&nbsp; visage {{ result.visage.verdict }} &nbsp;·&nbsp; voix {{ result.voix.verdict }}
+                {% else %}
+                  Image sans piste audio : seul le visage est analysé. Uploadez une vidéo pour la fusion complète A–D.
+                {% endif %}
               </p>
               <p class="mono text-caption" style="font-size:10px;color:var(--fg-dim);margin-top:.45rem;letter-spacing:.04em;">
-                {{ result.faces_detected }} visage(s) · crop {{ result.crop_size }}×{{ result.crop_size }} · seuil {{ '%.2f'|format(result.threshold) }}{% if result.frames %} · {{ result.frames }} frames{% endif %}{% if result.truth %} · vérité terrain : <strong style="color:var(--fg);">{{ result.truth }}</strong>{% endif %}
+                {{ result.faces_detected }} détection(s) · crop {{ result.crop_size }}×{{ result.crop_size }} · seuils {{ '%.2f'|format(result.thresholds.visage) }} / {{ '%.2f'|format(result.thresholds.voix) }}{% if result.frames %} · {{ result.frames }} frames{% endif %}{% if result.truth %} · vérité terrain : <strong style="color:var(--fg);">{{ result.truth }}</strong>{% endif %}{% if result.demo_source %} · démo : {{ result.demo_source }}{% endif %}
               </p>
             </div>
             <div class="img-wrap" style="width:72px;height:72px;border-radius:8px;overflow:hidden;border:1px solid var(--border-hi);flex-shrink:0;">
@@ -363,14 +458,22 @@ body {
           </div>
         </div>
 
+        {% if result.hors_dataset %}
+        <div class="anim-materialize" style="margin-bottom:1.25rem;padding:.75rem 1rem;border-radius:8px;border:1px solid #78350f;background:rgba(120,53,15,.3);color:#fbbf24;font-size:12px;line-height:1.5;">
+          Vidéo hors FakeAVCeleb : le modèle n'a pas été validé sur ce type de vidéo. Le score affiché est indicatif.
+        </div>
+        {% endif %}
+
         <!-- Model cards -->
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:1rem;">
 
           {% for model_key, label, stack, meta_lines in [
-              ('resnet', 'ResNet-18', 'Étudiant 2 — Transfer Learning',
-               [('Backbone', 'ResNet-18'), ('Weights', 'ImageNet'), ('Runtime', 'PyTorch')]),
-              ('cnn',    'CNN Baseline', 'Étudiant 1 — From Scratch',
-               [('Architecture', '4× Conv2D'), ('Regularisation', 'Dropout'), ('Optimiser', 'Adam')])
+              ('visage', 'EfficientNet-B0', 'FakeAVCeleb — branche visage',
+               [('Entrée', img_size ~ '×' ~ img_size ~ ' RGB'), ('Tête', 'Dropout + Linear(1)'),
+                ('AUC val.', '%.4f'|format(metrics.validation.visage) if metrics.validation.visage is not none else '—')]),
+              ('voix',   'CNN log-mel', 'FakeAVCeleb — branche voix',
+               [('Entrée', 'mel ' ~ n_mels ~ '×' ~ n_mels), ('Blocs', '4× Conv/BN/SiLU'),
+                ('AUC val.', '%.4f'|format(metrics.validation.voix) if metrics.validation.voix is not none else '—')])
              ] %}
           {% set m = result[model_key] %}
           <div class="card card-hover anim-materialize" style="padding:1.1rem 1rem;">
@@ -392,33 +495,30 @@ body {
               {% endif %}
             </div>
 
-            <!-- Confidence -->
-            <p class="mono" style="font-size:1.6rem;font-weight:700;color:{% if m.verdict == 'REAL' %}var(--real-text){% elif m.verdict == 'FAKE' %}var(--fake-text){% else %}#fbbf24{% endif %};letter-spacing:-.02em;line-height:1;margin-bottom:.2rem;">
-              {{ m.confidence }}<span style="font-size:.85rem;font-weight:400;color:var(--fg-muted);margin-left:1px;">%</span>
+            <!-- Raw model score -->
+            {% if m.verdict == '—' %}
+            <p style="font-size:12px;font-weight:600;color:#fbbf24;line-height:1.35;margin-bottom:.35rem;">Non applicable (pas d'audio)</p>
+            <p class="text-caption" style="font-size:11px;color:var(--fg-dim);margin-bottom:1rem;">analyse vocale indisponible</p>
+            {% else %}
+            <p class="mono" style="font-size:1.15rem;font-weight:700;color:{% if m.verdict == 'REAL' %}var(--real-text){% elif m.verdict == 'FAKE' %}var(--fake-text){% else %}#fbbf24{% endif %};letter-spacing:-.02em;line-height:1.3;margin-bottom:.25rem;">
+              score {{ model_key }} {{ '%.2f'|format(m.score) }} <span style="font-size:.75rem;font-weight:400;color:var(--fg-muted);">(seuil {{ '%.2f'|format(m.threshold) }})</span>
             </p>
-            <p class="text-caption" style="font-size:11px;color:var(--fg-dim);margin-bottom:1rem;">confidence</p>
-
-            <!-- Probability bars -->
+            <p class="text-caption" style="font-size:10px;color:#fbbf24;margin-bottom:.6rem;">score du modèle, pas une probabilité</p>
             <div style="margin-bottom:1rem;">
-              <!-- FAKE bar -->
-              <div style="display:flex;justify-content:space-between;margin-bottom:.3rem;">
-                <span class="text-caption" style="font-size:10px;color:var(--fg-dim);">FAKE</span>
-                <span class="mono text-caption" style="font-size:10px;color:var(--fake-text);">{{ m.prob_fake }}%</span>
-              </div>
-              <div class="bar-track" style="margin-bottom:.6rem;">
-                <div class="bar-fill" data-width="{{ m.prob_fake }}"
-                     style="background:linear-gradient(to right,#7f1d1d,var(--fake-text));"></div>
-              </div>
-              <!-- REAL bar -->
-              <div style="display:flex;justify-content:space-between;margin-bottom:.3rem;">
-                <span class="text-caption" style="font-size:10px;color:var(--fg-dim);">REAL</span>
-                <span class="mono text-caption" style="font-size:10px;color:var(--real-text);">{{ m.prob_real }}%</span>
-              </div>
               <div class="bar-track">
-                <div class="bar-fill" data-width="{{ m.prob_real }}"
-                     style="background:linear-gradient(to right,var(--green-lo),var(--green));"></div>
+                <div class="bar-fill" data-width="{{ (m.score * 100)|round|int }}"
+                     style="background:{% if m.verdict == 'FAKE' %}var(--fake-text){% else %}var(--green){% endif %};"></div>
+              </div>
+              <div style="display:flex;justify-content:space-between;margin-top:.3rem;">
+                <span class="mono text-caption" style="font-size:9px;color:var(--fg-dim);">0</span>
+                <span class="mono text-caption" style="font-size:9px;color:var(--fg-dim);">seuil {{ '%.2f'|format(m.threshold) }}</span>
+                <span class="mono text-caption" style="font-size:9px;color:var(--fg-dim);">1</span>
               </div>
             </div>
+            {% endif %}
+            {% if m.error and m.error != 'aucune piste audio dans une image' %}
+            <p class="text-caption" style="font-size:10px;color:#fbbf24;line-height:1.4;margin:-.6rem 0 1rem;">{{ m.error }}</p>
+            {% endif %}
 
             <!-- Metadata table -->
             <div style="padding-top:.85rem;border-top:1px solid var(--border);">
@@ -440,13 +540,71 @@ body {
 
         </div>
 
+        <!-- Category matrix, per-frame scores and mel preview -->
+        {% if result.categorie or result.frame_scores or result.mel_b64 %}
+        <div style="margin-top:1.25rem;display:grid;grid-template-columns:1fr 1fr;gap:1rem;">
+
+          {% if result.categorie %}
+          <div class="card" style="padding:1rem;">
+            <p class="mono text-caption" style="font-size:10px;letter-spacing:.08em;color:var(--fg-dim);margin-bottom:.15rem;">MATRICE DE FUSION · A–D</p>
+            <p class="text-caption" style="font-size:10px;color:var(--fg-dim);margin-bottom:.7rem;">Cellule prédite surlignée.</p>
+            <div class="cat-grid">
+              {% for code, video, voice in [
+                  ('A','vidéo réelle','voix réelle'),
+                  ('B','vidéo réelle','voix fausse'),
+                  ('C','vidéo fausse','voix réelle'),
+                  ('D','vidéo fausse','voix fausse')
+                  ] %}
+              <div class="cat-cell {% if result.categorie == code %}cat-active{% endif %}{% if code != 'A' %} cat-fake{% endif %}">
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:.3rem;">
+                  <span class="mono" style="font-size:13px;font-weight:700;color:{% if code == 'A' %}var(--green){% else %}var(--fake-text){% endif %};">{{ code }}</span>
+                  <span class="mono" style="font-size:8px;color:var(--fg-dim);">{{ 'RÉEL' if code == 'A' else 'FAUX' }}</span>
+                </div>
+                <p class="text-caption" style="font-size:10px;color:var(--fg-muted);">{{ video }}</p>
+                <p class="text-caption" style="font-size:10px;color:var(--fg-muted);">{{ voice }}</p>
+              </div>
+              {% endfor %}
+            </div>
+          </div>
+          {% endif %}
+
+          {% if result.frame_scores %}
+          <div class="card" style="padding:1rem;">
+            <p class="mono text-caption" style="font-size:10px;letter-spacing:.08em;color:var(--fg-dim);margin-bottom:.15rem;">SCORES VISAGE PAR FRAME</p>
+            <p class="text-caption" style="font-size:10px;color:var(--fg-dim);margin-bottom:.7rem;">Sortie brute par frame, non calibrée.</p>
+            <div style="display:flex;gap:4px;align-items:flex-end;height:62px;">
+              {% for score in result.frame_scores %}
+              {% set raw = score / 100 %}
+              <div style="flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;gap:3px;height:100%;">
+                <span class="mono" style="font-size:8px;color:var(--fg-dim);">{{ '%.2f'|format(raw) }}</span>
+                <div style="width:100%;height:{{ [raw * 100, 2]|max }}%;border-radius:3px 3px 0 0;background:{% if raw >= result.thresholds.visage %}var(--fake-text){% else %}var(--green){% endif %};opacity:.85;"></div>
+              </div>
+              {% endfor %}
+            </div>
+            <p class="mono text-caption" style="font-size:9px;color:var(--fg-dim);margin-top:.5rem;">seuil {{ '%.2f'|format(result.thresholds.visage) }}</p>
+          </div>
+          {% endif %}
+
+          {% if result.mel_b64 %}
+          <div class="card" style="padding:1rem;">
+            <p class="mono text-caption" style="font-size:10px;letter-spacing:.08em;color:var(--fg-dim);margin-bottom:.15rem;">SPECTROGRAMME LOG-MEL</p>
+            <p class="text-caption" style="font-size:10px;color:var(--fg-dim);margin-bottom:.7rem;">Entrée réelle de la branche voix.</p>
+            <img src="data:image/png;base64,{{ result.mel_b64 }}" alt="spectrogramme log-mel"
+                 style="width:100%;height:96px;object-fit:cover;display:block;border-radius:6px;border:1px solid var(--border);">
+            <p class="mono text-caption" style="font-size:9px;color:var(--fg-dim);margin-top:.5rem;">{{ n_mels }} bandes · {{ sample_rate // 1000 }} kHz · 4 s</p>
+          </div>
+          {% endif %}
+
+        </div>
+        {% endif %}
+
       {% else %}
 
         <!-- Empty state — clear wayfinding (Apple §16) -->
         <div style="border:1.5px dashed var(--border);border-radius:12px;padding:3.5rem 2rem;text-align:center;min-height:380px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1rem;">
           <p class="mono text-caption" style="font-size:11px;letter-spacing:.08em;color:var(--fg-dim);">AWAITING INPUT</p>
           <p style="font-size:14px;color:var(--fg-muted);max-width:280px;line-height:1.5;">
-            Upload an image on the left or run the demo sample to compare both models.
+            Uploadez une vidéo avec audio pour la fusion visage + voix, ou une image pour le visage seul.
           </p>
         </div>
 
@@ -462,10 +620,10 @@ body {
 <footer style="border-top:1px solid var(--border);padding:.9rem 1.5rem;">
   <div style="max-width:1100px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.5rem;">
     <span class="mono text-caption" style="font-size:10px;color:var(--fg-dim);letter-spacing:.05em;">
-      CELEB-DF V2 &nbsp;·&nbsp; BINARY CLASSIFICATION &nbsp;·&nbsp; 128×128 INPUT
+      FAKEAVCELEB V1.2 &nbsp;·&nbsp; FUSION A–D &nbsp;·&nbsp; {{ img_size }}×{{ img_size }} INPUT
     </span>
     <span class="mono text-caption" style="font-size:10px;color:var(--fg-dim);letter-spacing:.04em;">
-      PyTorch&nbsp;{{ torch_version }}&nbsp;&nbsp;·&nbsp;&nbsp;TensorFlow&nbsp;{{ tf_version }}
+      PyTorch&nbsp;{{ torch_version }}&nbsp;&nbsp;·&nbsp;&nbsp;PyAV&nbsp;{{ av_version }}
     </span>
   </div>
 </footer>

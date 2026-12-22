@@ -1,20 +1,4 @@
-"""
-=============================================================================
-Application Web Flask : Détection de Deepfakes (Celeb-DF v2)
-Comparaison en direct : CNN Simple (Étudiant 1) vs ResNet-18 (Étudiant 2)
-
-Corrections apportées par rapport à la version précédente :
-  · détection + recadrage du visage avant l'inférence (YuNet, OpenCV) ;
-  · CNN chargé en mode déterministe (les couches d'augmentation sont retirées
-    et un test de déterminisme est exécuté au démarrage) ;
-  · chargement des modèles explicite : plus de repli silencieux sur « — » ;
-  · carte de modèle partagée (model_card.json) : taille, normalisation, seuil ;
-  · codes HTTP corrects (400 / 413 / 415 / 422 / 503) et endpoint /health ;
-  · pipeline d'image partagé via le package `deepfake` (mêmes règles que le
-    notebook) ;
-  · gabarit HTML sorti de ce fichier (templates/index.html).
-=============================================================================
-"""
+"""Détection de deepfakes FakeAVCeleb : EfficientNet-B0 (visage) + CNN log-mel (voix)."""
 
 from __future__ import annotations
 
@@ -23,8 +7,8 @@ import io
 import logging
 import os
 import random
+import re
 import socket
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -33,73 +17,67 @@ import numpy as np
 from flask import Flask, flash, jsonify, redirect, render_template, request
 from PIL import Image
 
-from deepfake.config import BASE_DIR, load_model_card
-from deepfake.face import FaceDetector, FaceDetectorUnavailable, largest_face
-from deepfake.models import check_determinism, load_cnn, load_resnet18
-from deepfake.preprocess import (
-    ImageDecodeError,
-    cnn_batch,
-    open_image,
-    resnet_tensor,
-    to_rgb,
+from deepfake.config import (
+    BASE_DIR,
+    DEFAULT_MEAN,
+    DEFAULT_STD,
+    load_fakeav_card,
+    load_fakeav_metrics,
 )
+from deepfake.face import FaceDetector, FaceDetectorUnavailable, largest_face
+from deepfake.fakeav import (
+    AudioDecodeError,
+    CATEGORY_LABELS,
+    categorize,
+    crop_face_array,
+    decode_video,
+    load_fakeav_model,
+)
+from deepfake.preprocess import ImageDecodeError, open_image, to_rgb
 
-# ---------------------------------------------------------------------------
-# Journalisation
-# ---------------------------------------------------------------------------
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO"),
     format="%(asctime)s  %(levelname)-7s %(name)s : %(message)s",
 )
 log = logging.getLogger("deepfake.app")
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-CARD = load_model_card()
-RESNET_MODEL_PATH = BASE_DIR / "resnet18.pt"
-CNN_MODEL_PATH = BASE_DIR / "cnn_simple.keras"
-SAMPLES_DIR = BASE_DIR / "echantillons_20_photos"
-MAX_VIDEO_FRAMES = 5
+FAV = load_fakeav_card()
+METRICS = load_fakeav_metrics(FAV)
+DEMO_DIR = BASE_DIR / "demo_videos"
+HORS_DATASET_PREFIX = "HORS_"
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "dev-only-change-me")
-app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024  # 32 Mo
+app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
 
 
-# ---------------------------------------------------------------------------
-# Erreurs métier
-# ---------------------------------------------------------------------------
 class NoFaceDetected(Exception):
     """Aucun visage exploitable dans l'image."""
 
 
 class FaceDetectorMissing(Exception):
-    """Le détecteur de visages n'est pas disponible."""
+    """Le détecteur de visages de repli n'est pas disponible."""
 
 
 class VideoDecodeError(Exception):
-    """Le fichier ressemble à une vidéo mais aucune frame n'a pu être lue."""
+    """Le fichier est une vidéo mais aucune frame n'a pu être lue."""
 
 
-# ---------------------------------------------------------------------------
-# État runtime (chargé une seule fois, thread-safe)
-# ---------------------------------------------------------------------------
 @dataclass
 class RuntimeState:
-    resnet: object | None = None
-    cnn: object | None = None
+    face: object | None = None
+    voice: object | None = None
     detector: FaceDetector | None = None
     errors: dict[str, str] = field(default_factory=dict)
     device: str = "cpu"
     torch_version: str = "N/A"
-    tf_version: str = "N/A"
-    cnn_stochastic_layers: list[str] = field(default_factory=list)
+    av_version: str = "N/A"
+    audio_available: bool = False
 
 
 _state = RuntimeState()
 _state_lock = threading.Lock()
-_inference_lock = threading.Lock()  # sérialise l'inférence : modèles non réentrants
+_inference_lock = threading.Lock()
 _loaded = False
 
 
@@ -115,7 +93,7 @@ def pick_device():
 
 
 def load_runtime() -> RuntimeState:
-    """Charge modèles et détecteur une seule fois ; les erreurs sont exposées."""
+    """Charge les deux modèles une seule fois ; les erreurs sont exposées."""
     global _loaded
     with _state_lock:
         if _loaded:
@@ -132,282 +110,275 @@ def load_runtime() -> RuntimeState:
             log.error("PyTorch indisponible : %s", exc)
 
         if "torch" not in _state.errors:
-            try:
-                _state.resnet = load_resnet18(RESNET_MODEL_PATH, _state.device)
-                log.info("ResNet-18 chargé sur %s", _state.device)
-            except Exception as exc:  # checkpoint absent / incompatible
-                _state.errors["resnet"] = f"{type(exc).__name__}: {exc}"
-                log.error("Échec du chargement ResNet-18 : %s", exc, exc_info=True)
+            for kind, attribute, path, label in (
+                ("visage", "face", FAV.face_path, "EfficientNet-B0"),
+                ("voix", "voice", FAV.voice_path, "CNN voix"),
+            ):
+                if path is None:
+                    _state.errors[kind] = "Dossier resultats_fakeav introuvable"
+                    continue
+                try:
+                    model = load_fakeav_model(kind, path, _state.device)
+                    setattr(_state, attribute, model)
+                    log.info("%s chargé sur %s", label, _state.device)
+                except Exception as exc:
+                    _state.errors[kind] = f"{type(exc).__name__}: {exc}"
+                    log.error("Échec du chargement %s : %s", kind, exc, exc_info=True)
 
         try:
-            import tensorflow as tf
+            import av
 
-            _state.tf_version = tf.__version__
-        except Exception as exc:  # TF absent ou cassé : le CNN est facultatif
-            _state.errors["cnn"] = f"TensorFlow indisponible : {exc}"
-            log.warning("TensorFlow indisponible : %s", exc)
-        else:
-            try:
-                model, removed = load_cnn(CNN_MODEL_PATH, deterministic=True)
-                if not check_determinism(lambda batch: model.predict(batch, verbose=0)):
-                    raise RuntimeError(
-                        "le modèle reste non déterministe après retrait des couches aléatoires"
-                    )
-                _state.cnn = model
-                _state.cnn_stochastic_layers = removed
-                log.info("CNN Simple chargé (couches retirées : %s)", ", ".join(removed) or "aucune")
-            except Exception as exc:
-                _state.errors["cnn"] = f"{type(exc).__name__}: {exc}"
-                log.error("Échec du chargement CNN : %s", exc, exc_info=True)
+            _state.av_version = av.__version__
+            _state.audio_available = True
+        except ImportError as exc:
+            _state.errors["audio"] = f"PyAV indisponible : {exc}"
+            log.error("PyAV indisponible : %s", exc)
 
         try:
             detector = FaceDetector()
             detector.load()
             _state.detector = detector
-            log.info("Détecteur de visages chargé")
-        except FaceDetectorUnavailable as exc:
-            _state.errors["face_detector"] = str(exc)
-            log.error("Détecteur de visages indisponible : %s", exc)
+        except (FaceDetectorUnavailable, ImportError) as exc:
+            log.warning("Détecteur de repli indisponible : %s", exc)
 
         return _state
 
 
-# ---------------------------------------------------------------------------
-# Prédiction
-# ---------------------------------------------------------------------------
-def format_prediction(prob: float, threshold: float) -> dict:
-    """Convertit une probabilité « classe 1 » en verdict lisible."""
-    probability = float(np.clip(prob, 0.0, 1.0))
-    prob_fake = probability if CARD.class_1_is_fake else 1.0 - probability
-    prob_real = 1.0 - prob_fake
-
-    if prob_fake >= threshold:
-        verdict, confidence = "FAKE", prob_fake
-    else:
-        verdict, confidence = "REAL", prob_real
-
+def format_prediction(score: float, threshold: float) -> dict:
+    """Convertit le score brut du modèle en verdict ; aucune probabilité n'est inférée."""
+    value = float(np.clip(score, 0.0, 1.0))
     return {
-        "verdict": verdict,
-        "confidence": round(confidence * 100.0, 1),
-        "prob_fake": round(prob_fake * 100.0, 1),
-        "prob_real": round(prob_real * 100.0, 1),
+        "verdict": "FAKE" if value >= threshold else "REAL",
+        "score": round(value, 4),
         "threshold": threshold,
         "latency_ms": 0.0,
     }
 
 
-def _unavailable(reason: str) -> dict:
+def _unavailable(reason: str, threshold: float) -> dict:
     return {
         "verdict": "—",
-        "confidence": 0.0,
-        "prob_fake": 0.0,
-        "prob_real": 0.0,
-        "threshold": CARD.threshold,
+        "score": None,
+        "threshold": threshold,
         "latency_ms": 0.0,
         "error": reason,
     }
 
 
-def _predict_resnet(face: Image.Image) -> float:
+def _predict_face_scores(images: np.ndarray) -> list[float]:
     import torch
 
     state = load_runtime()
-    if state.resnet is None:
-        raise RuntimeError(state.errors.get("resnet", "ResNet-18 indisponible"))
+    if state.face is None:
+        raise RuntimeError(state.errors.get("visage", "EfficientNet indisponible"))
 
-    tensor = resnet_tensor(face, CARD.img_size, CARD.mean, CARD.std).to(state.device)
+    array = np.ascontiguousarray(np.asarray(images, dtype=np.float32)) / 255.0
+    tensor = torch.from_numpy(array).permute(0, 3, 1, 2)
+    mean = torch.tensor(DEFAULT_MEAN, dtype=torch.float32).view(1, 3, 1, 1)
+    std = torch.tensor(DEFAULT_STD, dtype=torch.float32).view(1, 3, 1, 1)
+    tensor = (tensor - mean) / std
+
+    scores: list[float] = []
     with torch.inference_mode():
-        logits = state.resnet(tensor)
+        for chunk in tensor.split(16):
+            batch = chunk.contiguous(memory_format=torch.channels_last).to(state.device)
+            scores.extend(torch.sigmoid(state.face(batch)).flatten().float().cpu().tolist())
+    return [float(score) for score in scores]
+
+
+def _predict_voice(mel: np.ndarray) -> float:
+    import torch
+
+    state = load_runtime()
+    if state.voice is None:
+        raise RuntimeError(state.errors.get("voix", "CNN voix indisponible"))
+
+    tensor = torch.from_numpy(np.ascontiguousarray(mel, dtype=np.float32))[None, None]
+    tensor = ((tensor - 0.5) / 0.25).contiguous(memory_format=torch.channels_last)
+    with torch.inference_mode():
+        logits = state.voice(tensor.to(state.device))
     return float(torch.sigmoid(logits).squeeze().item())
 
 
-def _predict_cnn(face: Image.Image) -> float:
+def _run_model(
+    name: str, data: np.ndarray, threshold: float
+) -> tuple[dict, float | None, list[float]]:
+    """Inférence chronométrée, avec repli CPU explicite si le backend GPU échoue."""
+
+    def predict():
+        if name == "visage":
+            values = _predict_face_scores(data)
+            return float(np.mean(values)) if values else 0.0, values
+        probability = _predict_voice(data)
+        return probability, [probability]
+
     state = load_runtime()
-    if state.cnn is None:
-        raise RuntimeError(state.errors.get("cnn", "CNN indisponible"))
-
-    batch = cnn_batch(face, CARD.img_size)
-    output = state.cnn.predict(batch, verbose=0)
-    return float(output.ravel()[0])
-
-
-def _run_model(name: str, face: Image.Image) -> dict:
-    """Inférence chronométrée d'un modèle, avec repli CPU explicite."""
-    predictor = _predict_resnet if name == "resnet" else _predict_cnn
-    state = load_runtime()
-
     try:
         started = time.perf_counter()
-        probability = predictor(face)
+        probability, scores = predict()
         elapsed = (time.perf_counter() - started) * 1000.0
     except Exception as exc:
         log.error("Inférence %s en échec : %s", name, exc)
-        if name == "resnet" and state.device != "cpu":
-            # Un backend GPU peut échouer sur un tenseur donné : on repasse
-            # durablement le modèle sur CPU au lieu de réessayer à chaque requête.
-            previous_device = state.device
+        if state.device != "cpu":
+            previous = state.device
             try:
-                state.resnet.to("cpu")
+                if state.face is not None:
+                    state.face.to("cpu")
+                if state.voice is not None:
+                    state.voice.to("cpu")
                 state.device = "cpu"
                 started = time.perf_counter()
-                probability = _predict_resnet(face)
+                probability, scores = predict()
                 elapsed = (time.perf_counter() - started) * 1000.0
-                log.warning("ResNet-18 basculé sur CPU après échec du backend %s", previous_device)
+                log.warning("Modèles basculés sur CPU après échec du backend %s", previous)
             except Exception as fallback_exc:
-                return _unavailable(f"{type(fallback_exc).__name__}: {fallback_exc}")
+                return (
+                    _unavailable(f"{type(fallback_exc).__name__}: {fallback_exc}", threshold),
+                    None,
+                    [],
+                )
         else:
-            return _unavailable(f"{type(exc).__name__}: {exc}")
+            return _unavailable(f"{type(exc).__name__}: {exc}", threshold), None, []
 
-    result = format_prediction(probability, CARD.threshold)
+    result = format_prediction(probability, threshold)
     result["latency_ms"] = round(elapsed, 1)
-    return result
+    return result, probability, scores
 
 
-def encode_preview(face: Image.Image, quality: int = 92) -> str:
+def encode_preview(face: np.ndarray | Image.Image, quality: int = 92) -> str:
     buffer = io.BytesIO()
-    face.save(buffer, format="JPEG", quality=quality)
+    image = face if isinstance(face, Image.Image) else Image.fromarray(face)
+    image.convert("RGB").save(buffer, format="JPEG", quality=quality)
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+def encode_mel_preview(mel: np.ndarray, width: int = 320, height: int = 96) -> str:
+    from PIL import ImageOps
+
+    array = np.clip(np.asarray(mel, dtype=np.float32).T * 255.0, 0, 255).astype(np.uint8)
+    image = Image.fromarray(array).resize((width, height), Image.Resampling.BILINEAR)
+    image = ImageOps.colorize(image, black="#0b1710", white="#34d399")
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
     return base64.b64encode(buffer.getvalue()).decode()
 
 
 def _consensus(first: dict, second: dict) -> bool | None:
     verdicts = {first["verdict"], second["verdict"]}
-    if verdicts & {"—", "ERR"}:
+    if "—" in verdicts:
         return None
     return first["verdict"] == second["verdict"]
 
 
-def analyze_image(image: Image.Image, truth: str | None = None) -> dict:
-    """Détecte le visage principal, recadre, puis interroge les deux modèles."""
-    state = load_runtime()
+def crop_for_image(image: Image.Image, state: RuntimeState) -> tuple[np.ndarray, int]:
+    """Recadrage Haar du notebook, avec repli YuNet si aucun visage n'est trouvé."""
+    rgb = to_rgb(image)
+    try:
+        crop, _, found = crop_face_array(rgb, FAV.img_size)
+        if found:
+            return crop, 1
+    except Exception as exc:
+        log.warning("Recadrage Haar indisponible : %s", exc)
 
     if state.detector is None:
         raise FaceDetectorMissing(
-            state.errors.get(
-                "face_detector",
-                "Détecteur de visages indisponible (voir /health).",
-            )
+            state.errors.get("face_detector", "Détecteur de visages indisponible.")
         )
-
-    rgb = to_rgb(image)
-    face, _, faces_detected = largest_face(rgb, state.detector, CARD.face_crop_margin)
+    face, _, count = largest_face(rgb, state.detector, 0.25)
     if face is None:
         raise NoFaceDetected(
-            "Aucun visage détecté. Utilisez une photo où le visage est visible "
-            "(l'application recadre automatiquement)."
+            "Aucun visage détecté. Utilisez une photo ou une vidéo où le visage est visible."
         )
+    return np.asarray(face.resize((FAV.img_size, FAV.img_size), Image.Resampling.BILINEAR)), count
+
+
+def _assemble(
+    face_result,
+    voice_result,
+    category,
+    faces,
+    frames,
+    image,
+    truth,
+    face_scores=None,
+    mel_b64=None,
+    demo_source=None,
+    hors_dataset=False,
+):
+    verdict_global = None
+    if category == "A":
+        verdict_global = "REAL"
+    elif category in ("B", "C", "D"):
+        verdict_global = "FAKE"
+
+    return {
+        "visage": face_result,
+        "voix": voice_result,
+        "consensus": _consensus(face_result, voice_result),
+        "categorie": category,
+        "categorie_libelle": CATEGORY_LABELS.get(category) if category else None,
+        "verdict_global": verdict_global,
+        "image_b64": encode_preview(image),
+        "faces_detected": faces,
+        "crop_size": FAV.img_size,
+        "thresholds": FAV.thresholds,
+        "truth": truth,
+        "frames": frames,
+        "frame_scores": [round(100.0 * score, 1) for score in (face_scores or [])],
+        "mel_b64": mel_b64,
+        "demo_source": demo_source,
+        "hors_dataset": hors_dataset,
+    }
+
+
+def analyze_image(image: Image.Image, truth: str | None = None) -> dict:
+    """Photo : visage uniquement, la voix est indisponible sans piste audio."""
+    state = load_runtime()
+    crop, faces = crop_for_image(image, state)
 
     with _inference_lock:
-        resnet_result = _run_model("resnet", face)
-        cnn_result = _run_model("cnn", face)
-
-    return {
-        "resnet": resnet_result,
-        "cnn": cnn_result,
-        "consensus": _consensus(resnet_result, cnn_result),
-        "image_b64": encode_preview(face),
-        "faces_detected": faces_detected,
-        "crop_size": CARD.img_size,
-        "threshold": CARD.threshold,
-        "truth": truth,
-        "frames": None,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Vidéo (facultative : OpenCV + frames échantillonnées)
-# ---------------------------------------------------------------------------
-def extract_video_frames(data: bytes, max_frames: int = MAX_VIDEO_FRAMES) -> list[Image.Image]:
-    """Échantillonne quelques frames réparties sur la durée de la vidéo."""
-    try:
-        import cv2  # type: ignore
-    except ImportError as exc:
-        raise VideoDecodeError(
-            "Support vidéo indisponible : pip install opencv-python-headless"
-        ) from exc
-
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as handle:
-            handle.write(data)
-            tmp_path = handle.name
-
-        capture = cv2.VideoCapture(tmp_path)
-        try:
-            total = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-            if total <= 0:
-                return []
-            indices = np.linspace(0, max(total - 1, 0), num=min(max_frames, total), dtype=int)
-            frames: list[Image.Image] = []
-            for index in indices:
-                capture.set(cv2.CAP_PROP_POS_FRAMES, int(index))
-                ok, frame = capture.read()
-                if ok and frame is not None:
-                    frames.append(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
-            return frames
-        finally:
-            capture.release()
-    finally:
-        if tmp_path:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-
-
-def analyze_video(frames: list[Image.Image]) -> dict:
-    """Moyenne les probabilités sur les frames où un visage est détecté."""
-    state = load_runtime()
-    if state.detector is None:
-        raise FaceDetectorMissing(state.errors.get("face_detector", "Détecteur indisponible"))
-
-    resnet_scores, cnn_scores, face_counts = [], [], []
-    face: Image.Image | None = None
-
-    for frame in frames:
-        crop, _, count = largest_face(to_rgb(frame), state.detector, CARD.face_crop_margin)
-        if crop is None:
-            continue
-        face_counts.append(count)
-        face = face or crop
-        with _inference_lock:
-            if state.resnet is not None:
-                try:
-                    resnet_scores.append(_predict_resnet(crop))
-                except Exception as exc:
-                    log.warning("Frame ignorée (ResNet) : %s", exc)
-            if state.cnn is not None:
-                try:
-                    cnn_scores.append(_predict_cnn(crop))
-                except Exception as exc:
-                    log.warning("Frame ignorée (CNN) : %s", exc)
-
-    if face is None:
-        raise NoFaceDetected(
-            "Aucun visage détecté dans les frames analysées. Essayez une image fixe."
+        face_result, _, face_scores = _run_model(
+            "visage", crop[None, ...], FAV.face_threshold
         )
 
-    resnet_result = (
-        format_prediction(float(np.mean(resnet_scores)), CARD.threshold)
-        if resnet_scores
-        else _unavailable("aucune frame exploitable")
-    )
-    cnn_result = (
-        format_prediction(float(np.mean(cnn_scores)), CARD.threshold)
-        if cnn_scores
-        else _unavailable("aucune frame exploitable")
+    voice_result = _unavailable("aucune piste audio dans une image", FAV.voice_threshold)
+    return _assemble(
+        face_result,
+        voice_result,
+        None,
+        faces,
+        None,
+        crop,
+        truth,
+        face_scores=face_scores,
     )
 
-    return {
-        "resnet": resnet_result,
-        "cnn": cnn_result,
-        "consensus": _consensus(resnet_result, cnn_result),
-        "image_b64": encode_preview(face),
-        "faces_detected": max(face_counts),
-        "crop_size": CARD.img_size,
-        "threshold": CARD.threshold,
-        "truth": None,
-        "frames": len(face_counts),
-    }
+
+def analyze_video_bytes(data: bytes, truth: str | None = None) -> dict:
+    """Vidéo : 8 crops visage + log-mel, puis fusion en quatre catégories."""
+    if not load_runtime().audio_available:
+        raise VideoDecodeError(
+            "Support audio indisponible : pip install av>=12,<19 scipy>=1.9"
+        )
+
+    images, mel, hits = decode_video(data, FAV)
+    with _inference_lock:
+        face_result, face_score, face_scores = _run_model(
+            "visage", images, FAV.face_threshold
+        )
+        voice_result, voice_score, _ = _run_model("voix", mel, FAV.voice_threshold)
+
+    return _assemble(
+        face_result,
+        voice_result,
+        categorize(face_score, voice_score, FAV),
+        hits,
+        len(images),
+        images[len(images) // 2],
+        truth,
+        face_scores=face_scores,
+        mel_b64=encode_mel_preview(mel),
+    )
 
 
 def analyze_bytes(data: bytes, truth: str | None = None) -> dict:
@@ -415,32 +386,32 @@ def analyze_bytes(data: bytes, truth: str | None = None) -> dict:
     try:
         image = open_image(data)
     except ImageDecodeError:
-        frames = extract_video_frames(data)
-        if not frames:
-            raise VideoDecodeError(
-                "Fichier illisible : ni image valide, ni vidéo décodable."
-            )
-        return analyze_video(frames)
+        try:
+            return analyze_video_bytes(data, truth=truth)
+        except AudioDecodeError as exc:
+            raise VideoDecodeError(str(exc)) from exc
     return analyze_image(image, truth=truth)
 
 
-# ---------------------------------------------------------------------------
-# Rendu
-# ---------------------------------------------------------------------------
 def render_page(result: dict | None = None, status: int = 200):
     state = load_runtime()
     return (
         render_template(
             "index.html",
             result=result,
-            resnet_ready=state.resnet is not None,
-            cnn_ready=state.cnn is not None,
+            visage_ready=state.face is not None,
+            voix_ready=state.voice is not None,
             model_errors=state.errors,
             torch_version=state.torch_version,
-            tf_version=state.tf_version,
+            av_version=state.av_version,
             device=state.device,
-            img_size=CARD.img_size,
-            threshold=CARD.threshold,
+            img_size=FAV.img_size,
+            n_mels=FAV.n_mels,
+            frames=FAV.frames,
+            sample_rate=FAV.sample_rate,
+            thresholds=FAV.thresholds,
+            category_labels=CATEGORY_LABELS,
+            metrics=METRICS,
             max_upload_mb=app.config["MAX_CONTENT_LENGTH"] // (1024 * 1024),
         ),
         status,
@@ -451,9 +422,6 @@ def wants_json() -> bool:
     return request.path.startswith("/api/") or request.accept_mimetypes.best == "application/json"
 
 
-# ---------------------------------------------------------------------------
-# Routes
-# ---------------------------------------------------------------------------
 @app.route("/", methods=["GET", "POST"])
 def index():
     if request.method == "GET":
@@ -466,17 +434,17 @@ def index():
 
     try:
         result = analyze_bytes(uploaded.read())
-    except NoFaceDetected as exc:
+    except (NoFaceDetected, FaceDetectorMissing) as exc:
         flash(str(exc), "error")
-        return render_page(status=422)
-    except (FaceDetectorMissing, VideoDecodeError) as exc:
+        return render_page(status=503 if isinstance(exc, FaceDetectorMissing) else 422)
+    except VideoDecodeError as exc:
         log.error("Analyse impossible : %s", exc)
         flash(f"Analyse impossible : {exc}", "error")
-        return render_page(status=503 if isinstance(exc, FaceDetectorMissing) else 400)
+        return render_page(status=400)
     except Image.DecompressionBombError:
         flash("Image trop grande (limite 40 Mpx).", "error")
         return render_page(status=400)
-    except Exception as exc:  # noqa: BLE001 - on informe l'utilisateur
+    except Exception as exc:
         log.exception("Erreur inattendue pendant l'analyse")
         flash(f"Erreur : {exc}", "error")
         return render_page(status=500)
@@ -484,28 +452,85 @@ def index():
     return render_page(result)
 
 
-@app.route("/demo", methods=["POST"])
-def demo():
-    """Analyse un échantillon du dépôt et affiche la vérité terrain."""
-    samples = sorted(SAMPLES_DIR.glob("*.jpg"))
+def _demo_videos(hors_dataset: bool) -> list[Path]:
+    if not DEMO_DIR.is_dir():
+        return []
+    videos = sorted(
+        path
+        for path in DEMO_DIR.iterdir()
+        if path.is_file() and path.suffix.lower() in {".mp4", ".mov", ".mkv"}
+    )
+    return [
+        path
+        for path in videos
+        if path.name.upper().startswith(HORS_DATASET_PREFIX) == hors_dataset
+    ]
+
+
+def _demo_truth(name: str) -> str | None:
+    match = re.search(r"vraie([ABCD])", name, re.IGNORECASE)
+    return f"catégorie {match.group(1).upper()}" if match else None
+
+
+def _notebook_prediction(name: str) -> str | None:
+    match = re.search(r"predite([ABCD])", name, re.IGNORECASE)
+    return match.group(1).upper() if match else None
+
+
+def _demo_page(hors_dataset: bool):
+    samples = _demo_videos(hors_dataset)
     if not samples:
-        flash("Aucun échantillon de démonstration dans le dépôt.", "error")
+        if hors_dataset:
+            hint = "Placez un clip nommé HORS_*.mp4 dans demo_videos/."
+        else:
+            hint = "Lancez python preparer_demo.py avec predictions_test.csv pour les copier."
+        flash(f"Aucune vidéo de démonstration dans demo_videos/. {hint}", "error")
         return render_page(status=404)
 
     sample = random.choice(samples)
-    truth = "FAKE" if "_FAKE_" in sample.name else "REAL"
     try:
-        result = analyze_image(open_image(sample), truth=truth)
+        truth = None if hors_dataset else _demo_truth(sample.name)
+        result = analyze_video_bytes(sample.read_bytes(), truth=truth)
     except (NoFaceDetected, FaceDetectorMissing) as exc:
         flash(str(exc), "error")
         return render_page(status=422)
-    except Exception as exc:  # noqa: BLE001
+    except (VideoDecodeError, AudioDecodeError) as exc:
+        log.error("Démo impossible : %s", exc)
+        flash(f"Analyse impossible : {exc}", "error")
+        return render_page(status=400)
+    except Exception as exc:
         log.exception("Erreur pendant la démo")
         flash(f"Erreur démo : {exc}", "error")
         return render_page(status=500)
 
-    flash(f"Échantillon : {sample.name} — vérité terrain : {truth}.", "info")
+    result["demo_source"] = sample.name
+    result["hors_dataset"] = hors_dataset
+    if hors_dataset:
+        flash(
+            "Vidéo hors FakeAVCeleb : le modèle n'a pas été validé sur ce type de vidéo.",
+            "warning",
+        )
+    else:
+        parts = [f"Vidéo du test : {sample.name}"]
+        if truth:
+            parts.append(f"vérité terrain : {truth}")
+        predicted = _notebook_prediction(sample.name)
+        if predicted:
+            parts.append(f"prédiction du notebook : {predicted}")
+        flash(" — ".join(parts), "info")
     return render_page(result)
+
+
+@app.route("/demo", methods=["POST"])
+def demo():
+    """Analyse une vidéo du jeu de test issue de predictions_test.csv."""
+    return _demo_page(hors_dataset=False)
+
+
+@app.route("/demo-hors", methods=["POST"])
+def demo_hors():
+    """Analyse une vidéo hors FakeAVCeleb, sans validation du modèle sur ce domaine."""
+    return _demo_page(hors_dataset=True)
 
 
 @app.route("/api/predict", methods=["POST"])
@@ -524,18 +549,22 @@ def api_predict():
         return jsonify({"status": "error", "error": "unreadable", "message": str(exc)}), 400
     except Image.DecompressionBombError:
         return jsonify({"status": "error", "error": "image_too_large"}), 400
-    except Exception as exc:  # noqa: BLE001 - pas de fuite de trace interne
+    except Exception as exc:
         log.exception("Erreur API")
         return jsonify({"status": "error", "error": "internal_error", "message": str(exc)}), 500
 
     return jsonify(
         {
             "status": "success",
+            "categorie": result["categorie"],
+            "categorie_libelle": result["categorie_libelle"],
+            "verdict_global": result["verdict_global"],
             "consensus": result["consensus"],
             "faces_detected": result["faces_detected"],
             "frames": result["frames"],
-            "threshold": result["threshold"],
-            "models": {"resnet18": result["resnet"], "cnn_simple": result["cnn"]},
+            "frame_scores": result["frame_scores"],
+            "thresholds": result["thresholds"],
+            "models": {"visage": result["visage"], "voix": result["voix"]},
         }
     )
 
@@ -544,9 +573,10 @@ def api_predict():
 def health():
     state = load_runtime()
     models = {
-        "resnet18": state.resnet is not None,
-        "cnn_simple": state.cnn is not None,
+        "visage": state.face is not None,
+        "voix": state.voice is not None,
         "face_detector": state.detector is not None,
+        "audio_decoder": state.audio_available,
     }
     return (
         jsonify(
@@ -555,23 +585,21 @@ def health():
                 "models": models,
                 "errors": state.errors,
                 "device": state.device,
-                "cnn_stochastic_layers_removed": state.cnn_stochastic_layers,
                 "model_card": {
-                    "img_size": CARD.img_size,
-                    "threshold": CARD.threshold,
-                    "mean": list(CARD.mean),
-                    "std": list(CARD.std),
+                    "img_size": FAV.img_size,
+                    "frames": FAV.frames,
+                    "thresholds": FAV.thresholds,
+                    "mean": list(DEFAULT_MEAN),
+                    "std": list(DEFAULT_STD),
+                    "source": str(FAV.directory) if FAV.directory else None,
                 },
-                "versions": {"torch": state.torch_version, "tensorflow": state.tf_version},
+                "versions": {"torch": state.torch_version, "av": state.av_version},
             }
         ),
-        200 if all(models.values()) else 503,
+        200 if state.face is not None and state.voice is not None else 503,
     )
 
 
-# ---------------------------------------------------------------------------
-# Gestion des erreurs HTTP
-# ---------------------------------------------------------------------------
 @app.errorhandler(413)
 def handle_too_large(_error):
     message = f"Fichier trop volumineux (maximum {app.config['MAX_CONTENT_LENGTH'] // (1024 * 1024)} Mo)."
@@ -597,11 +625,8 @@ def handle_server_error(error):
     return render_page(status=500)
 
 
-# ---------------------------------------------------------------------------
-# Entrée
-# ---------------------------------------------------------------------------
 def get_free_port(preferred: int = 5001) -> int:
-    """AirPlay occupe 5000 sur macOS : on cherche un port libre."""
+    """Cherche un port libre, AirPlay occupant souvent 5000 sur macOS."""
     for port in [preferred, 5001, 8080, 8000, 5050, 5000]:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             if sock.connect_ex(("127.0.0.1", port)) != 0:
@@ -616,7 +641,7 @@ def main() -> None:
     if app.secret_key == "dev-only-change-me":
         log.warning("FLASK_SECRET_KEY non défini : clé de développement utilisée.")
 
-    log.info("Chargement des modèles…")
+    log.info("Chargement des modèles FakeAV…")
     state = load_runtime()
     if state.errors:
         log.warning("Chargement partiel : %s", state.errors)
